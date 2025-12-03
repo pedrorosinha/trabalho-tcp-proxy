@@ -1,0 +1,112 @@
+# Arquivo docker-compose: orquestra serviços do experimento.
+# - proxy: encaminha tráfego, coleta métricas e aplica políticas (pacing, delayed-forward, ajuste de buffers).
+# - upstream: servidor de teste (echo); instala iproute2 para permitir uso de 'tc' nos cenários.
+# - client: exemplo para gerar tráfego (opcional).
+# - plotter: gera gráficos a partir de metrics.csv/metrics.log.
+# Variáveis importantes (exemplos):
+# - PROXY_RATE_LIMIT_BPS: limite (bytes/s) para pacing; "0" desabilita.
+# - ENABLE_DELAYED_ACK_ADAPTIVE / ENABLE_PACING / ENABLE_ADAPT_SOCKBUF: flags 0/1 para políticas.
+# - PROXY_METRICS_LOG / PROXY_METRICS_CSV: caminhos de saída (montados em ./proxy no host).
+
+services:
+  proxy:
+    # serviço proxy: aceita conexões do cliente e encaminha ao upstream
+    # variáveis importantes: PROXY_RATE_LIMIT_BPS, ENABLE_PACING, METRICS_HTTP_PORT
+    # logs/metrics são salvos em /app/proxy/metrics.log e /app/proxy/metrics.csv
+    build: .
+    container_name: tcp_proxy
+    ports:
+      - "15000:15000"
+      - "15001:15001" # porta do servidor HTTP de métricas
+    depends_on:
+      - upstream
+    environment:
+      PROXY_UPSTREAM_HOST: upstream
+      PROXY_UPSTREAM_PORT: "16000"
+      PROXY_RATE_LIMIT_BPS: "0"
+      PROXY_DELAY_MS: "0"
+      PROXY_METRICS_INTERVAL: "1.0"
+      PROXY_METRICS_LOG: "/app/proxy/metrics.log"
+      PROXY_METRICS_CSV: "/app/proxy/metrics.csv" # <-- novo: caminho do CSV de métricas
+      METRICS_HTTP_PORT: "15001"
+      ENABLE_DELAYED_ACK_ADAPTIVE: "1"
+      ENABLE_PACING: "1"
+      ENABLE_ADAPT_SOCKBUF: "1"
+    restart: unless-stopped
+    volumes:
+      - ./proxy:/app/proxy
+    working_dir: /app/proxy
+    command: ["python", "proxy.py"]
+    cap_add:
+      - NET_ADMIN
+
+  upstream:
+    # serviço upstream: servidor echo usado para testes
+    # instalamos iproute2 no arranque para garantir disponibilidade do comando `tc`
+    # (usado pelos scripts de teste em tests/run_scenarios.sh)
+    image: python:3.11-slim
+    container_name: upstream
+    volumes:
+      - ./proxy:/app/proxy
+    working_dir: /app/proxy
+    # instalar iproute2 (tc) no arranque e depois executar o servidor de exemplo
+    command:
+      - sh
+      - -c
+      - |
+        apt-get update \
+          && apt-get install -y --no-install-recommends iproute2 iputils-ping \
+          && rm -rf /var/lib/apt/lists/* \
+          && python examples/echo_server.py
+    ports:
+      - "16000:16000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',16000)); s.close()"
+      interval: 5s
+      timeout: 2s
+      retries: 5
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+
+  # optional client service for demo (manual run)
+  client:
+    # cliente de exemplo que envia tráfego através do proxy (ou diretamente, alterando env)
+    image: python:3.11-slim
+    container_name: example_client
+    volumes:
+      - ./proxy:/app/proxy
+    working_dir: /app/proxy
+    environment:
+      PROXY_HOST: proxy
+      PROXY_PORT: "15000"
+    command: ["python", "examples/echo_client.py"]
+    depends_on:
+      - proxy
+    restart: "no"
+
+  # serviço para gerar gráficos a partir de metrics.csv / metrics.log
+  plotter:
+    # serviço para gerar gráficos (executa plot_metrics.py)
+    # outputs: /app/proxy/plots/*.png (salvo no host via volume ./proxy)
+    image: python:3.11-slim
+    container_name: tcp_plotter
+    volumes:
+      - ./proxy:/app/proxy
+    working_dir: /app/proxy
+    # instala dependências do requirements (se houver) e executa o plot uma vez; não reinicia
+    command:
+      [
+        "sh",
+        "-c",
+        "pip install -r /app/proxy/requirements.txt >/dev/null 2>&1 || true && python examples/plot_metrics.py --csv /app/proxy/metrics.csv --log /app/proxy/metrics.log --outdir /app/proxy/plots",
+      ]
+    depends_on:
+      - proxy
+    restart: "no"
+    cap_add:
+      - NET_ADMIN
